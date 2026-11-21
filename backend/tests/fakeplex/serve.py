@@ -28,6 +28,11 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from . import FakePlex, sound
+from .lists import PING
+
+EVENTS = "/:/eventsource/notifications"
+#: Seconds between two pings of the stream (Plex: about ten; nexmix counts 45 silent seconds as a dead stream).
+PING_EVERY = 5.0
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>Plex</title>
 <body style="font:16px sans-serif;padding:40px">Signed in at the stand-in Plex. This window closes.
@@ -76,6 +81,8 @@ def make_handler(fake: FakePlex, state: dict[str, float]) -> type[BaseHTTPReques
                                     headers=dict(self.headers.items()), content=body)
             if state.get("delay") and path.startswith("/library/sections/") and path.endswith("/all"):
                 time.sleep(state["delay"])
+            # What is told from here on goes to an open stream of events; what came before is in its first answer.
+            seen = len(fake.lists.told)
             try:
                 answer = fake.handle(request)
             except httpx.HTTPError:
@@ -83,6 +90,8 @@ def make_handler(fake: FakePlex, state: dict[str, float]) -> type[BaseHTTPReques
                 return None
             if path == sound.START and answer.status_code == 200:
                 return self._pace(answer.content)
+            if path == EVENTS and answer.status_code == 200:
+                return self._events(answer.content, seen)
             return self._send(answer.status_code, answer.content, answer.headers.get("content-type", "text/plain"))
 
         def _pace(self, body: bytes) -> None:
@@ -97,6 +106,32 @@ def make_handler(fake: FakePlex, state: dict[str, float]) -> type[BaseHTTPReques
                     self.wfile.flush()
                     if start >= 131072:
                         time.sleep(0.2)
+            except OSError:
+                return
+
+        def _events(self, first: bytes, seen: int) -> None:
+            """The stream of events as a real Plex keeps it: open, each event at once, a ping every few seconds. A
+            stream that ended after every ping made nexmix wait longer and longer before opening it again (as it must
+            behind a proxy that does that), and an event could wait half a minute. It ends when the reader goes or
+            the server is made to fail (``/fake/down``). Every open stream gets every event: one whose reader is gone
+            and that has not noticed yet takes nothing away from the others."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.wfile.write(first)
+                self.wfile.flush()
+                pinged = time.monotonic()
+                while fake.fail_after is None:
+                    time.sleep(0.1)
+                    waiting, seen = fake.lists.told_since(seen)
+                    if time.monotonic() - pinged >= PING_EVERY:
+                        waiting += PING
+                        pinged = time.monotonic()
+                    if waiting:
+                        self.wfile.write(waiting)
+                        self.wfile.flush()
             except OSError:
                 return
 

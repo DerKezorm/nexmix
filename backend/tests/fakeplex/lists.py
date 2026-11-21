@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from . import FakePlex
 
 TRACK = 10
+PING = b'event: ping\ndata: {"PingEntry": {}}\n\n'
 NOT_FOUND = "<html><head><title>Not Found</title></head><body><h1>404 Not Found</h1></body></html>"[:85]
 
 
@@ -63,6 +64,8 @@ class PlaylistStore:
     pending: list[list[int]] = field(default_factory=list)
     #: Events of the stream not yet sent: ``(event, data)``.
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    #: Every event ever told, as lines of the stream: each stream kept open (``serve``) sends all after its start.
+    told: list[bytes] = field(default_factory=list)
     lock: threading.RLock = field(default_factory=threading.RLock)
     #: Every write of nexmix: ``(method, path, params)``.
     writes: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)
@@ -83,6 +86,7 @@ class PlaylistStore:
         if meta:
             entry["metadataState"] = meta
         self.events.append(("timeline", {"TimelineEntry": entry}))
+        self.told.append(_lines([self.events[-1]]))
 
     def settle(self) -> None:
         """Every ``updatedAt`` still to come is there now."""
@@ -314,13 +318,30 @@ class PlaylistStore:
         container.update({"size": len(entries), "Metadata": entries})
         return _json({"MediaContainer": container})
 
-    def stream(self) -> httpx.Response:
-        """The stream of events: what is waiting, then a ping, then the end (the client connects again)."""
+    def waiting(self) -> bytes:
+        """The events not sent yet, as lines of the stream (taken: each goes out once)."""
         with self.lock:
             waiting, self.events = self.events, []
-        body = "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in waiting)
-        body += 'event: ping\ndata: {"PingEntry": {}}\n\n'
-        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+        return _lines(waiting)
+
+    def told_since(self, seen: int) -> tuple[bytes, int]:
+        """The events told after the first ``seen``, for a stream kept open, and how many there are now. They count as
+        sent: a stream opened later does not get them again."""
+        with self.lock:
+            fresh = b"".join(self.told[seen:])
+            if fresh:
+                self.events = []
+            return fresh, len(self.told)
+
+    def stream(self) -> httpx.Response:
+        """The stream of events: what is waiting, then a ping, then the end (the client connects again). Over a socket
+        (``serve``) it stays open instead, as at a real Plex."""
+        body = self.waiting() + PING
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+
+def _lines(events: list[tuple[str, dict[str, Any]]]) -> bytes:
+    return "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events).encode()
 
 
 def _tracks_of(text: str, fake: FakePlex) -> list[int] | None:
