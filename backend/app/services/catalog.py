@@ -672,9 +672,12 @@ def _run(db: Session, job: Job, kind: str,
         logger.info("Catalogue run done kind=%s server=%s artists=%s albums=%s tracks=%s songs=%s changed=%s "
                     "removed=%s", kind, run.server_id, run.artists, run.albums, run.tracks, run.songs, run.changed,
                     run.removed)
-        # The search index and the browser's catalogue follow the new state at once.
+        # The search index and the browser's catalogue follow the new state at once. A partial run that took in
+        # nothing leaves both as they are: rewriting the index of every track each quarter of an hour wrote gigabytes
+        # a day, and the view would only be the same again.
         try:
-            catalog_view.reindex(db, run.server_id)
+            if kind == "full" or run.changed or run.removed or not catalog_view.indexed(db, run.server_id):
+                catalog_view.reindex(db, run.server_id)
         except Exception:
             db.rollback()
             logger.exception("Search index could not be made")

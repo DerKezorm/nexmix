@@ -14,7 +14,8 @@
 Each media server has its own: a playlist is searched in the catalogue of its source server. It is built when first
 asked for after the catalogue changed (and right after each run), kept in memory with its packed form, and named by
 its content (``etag``, which names the server too): an unchanged catalogue after a partial run keeps its name, and the
-browser's copy stays good (``304``).
+browser's copy stays good (``304``). A partial run that took in nothing leaves the view as it is: it is not even built
+again (every quarter of an hour, for each server, that cost a second index in memory and seconds of work).
 
 **The search index** (``track_search``, a full-text table cut in threes) holds the live tracks' folded texts with the
 server of each; the server's search (``search_tracks``) takes from it the tracks worth looking at and then applies the
@@ -34,7 +35,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Connection, select, text
+from sqlalchemy import Connection, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -47,6 +48,7 @@ from ..models import (
     CatalogTag,
     CatalogTrack,
     MediaServer,
+    SyncRun,
     TrackTag,
 )
 from . import media, search
@@ -85,17 +87,27 @@ def forget() -> None:
 
 
 def _stamp(db: Session, server_id: int | None) -> tuple[int, int, str] | None:
-    """The server (None: the first one connected), its live generation and the time of its last run, in one fixed state
-    of the database (``catalog.hold``): every query of the session after it sees that state, whatever a run switches or
-    writes meanwhile."""
+    """The server (None: the first one connected), its live generation and what names the state of the catalogue in it,
+    in one fixed state of the database (``catalog.hold``): every query of the session after it sees that state, whatever
+    a run switches or writes meanwhile.
+
+    The state is the last full run and the last partial run that took something in (``changed``, ``removed``); a partial
+    run that found nothing new changes neither. Without runs (a catalogue written straight into the tables) the time of
+    the last run of any kind stands for it."""
     from . import catalog
 
     catalog.hold(db)
     row = media.get(db, server_id) if server_id is not None else media.primary(db)
     if row is None or not row.active or not row.generation:
         return None
-    synced = db.scalar(select(MediaServer.synced_at).where(MediaServer.id == row.id))
-    return row.id, int(row.generation), synced.isoformat() if synced else ""
+    synced, full = db.execute(select(MediaServer.synced_at, MediaServer.full_at)
+                              .where(MediaServer.id == row.id)).one()
+    runs = db.execute(select(func.count(SyncRun.id), func.max(SyncRun.id).filter(
+        SyncRun.kind == "partial", or_(SyncRun.changed > 0, SyncRun.removed > 0)))
+        .where(SyncRun.server_id == row.id, SyncRun.state == "done")).one()
+    if not runs[0]:
+        return row.id, int(row.generation), synced.isoformat() if synced else ""
+    return row.id, int(row.generation), f"{full.isoformat() if full else ''}|{runs[1] or ''}"
 
 
 def compact(db: Session, generation: int, server_id: int | None = None) -> dict[str, Any]:
@@ -268,6 +280,12 @@ def reindex(db: Session, server_id: int | None = None) -> int:
     db.commit()
     logger.info("Search index made tracks=%s seconds=%s", count, round(time.monotonic() - started, 2))
     return count
+
+
+def indexed(db: Session, server_id: int) -> bool:
+    """Whether the search index holds tracks of a server (it is empty for one until a run made it)."""
+    return db.execute(text("SELECT 1 FROM track_search WHERE server_id = :s LIMIT 1"),
+                      {"s": server_id}).first() is not None
 
 
 def candidates(db: Session, view: View, query: str) -> list[int] | None:

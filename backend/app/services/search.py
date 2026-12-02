@@ -24,6 +24,7 @@ import heapq
 import json
 import math
 import unicodedata
+from array import array
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,10 @@ ARTIST_TOP = 15
 
 #: The weight of a mood by where it is named.
 TRACK_WEIGHT, ALBUM_WEIGHT, ARTIST_WEIGHT = 1.0, 0.7, 0.4
+#: The weights by their code in ``Index.by_mood_level``.
+LEVELS = (TRACK_WEIGHT, ALBUM_WEIGHT, ARTIST_WEIGHT)
+#: Moods filtered for, kept per index: a filter costs a few milliseconds, each kept one up to a few megabytes.
+MOOD_CACHE = 32
 
 
 def fold(text: Any) -> str:
@@ -85,6 +90,7 @@ class Index:
     hay: list[str] = field(default_factory=list)
     title_fold: list[str] = field(default_factory=list)
     shown_fold: list[str] = field(default_factory=list)
+    #: Per track: its weight for each mood it has (read only: tracks alike share one).
     mood_weights: list[dict[int, float]] = field(default_factory=list)
     song_pop: dict[int, int] = field(default_factory=dict)
     song_versions: dict[int, int] = field(default_factory=dict)
@@ -113,18 +119,20 @@ class Index:
     artist_tracks: list[list[int]] = field(default_factory=list)
     artist_position: dict[int, int] = field(default_factory=dict)
     # For the server's own shortcuts: the tracks per mood, per decade, per genre, and the songs by popularity.
-    by_mood: dict[int, list[int]] = field(default_factory=dict)
+    #: Per mood: the tracks that have it, and in step the code of its weight there (``LEVELS``). Plain arrays: in
+    #: lists of tuples they took 100 MB of a library of 64,000 tracks.
+    by_mood: dict[int, array[int]] = field(default_factory=dict)
+    by_mood_level: dict[int, bytearray] = field(default_factory=dict)
     by_decade: dict[int, list[int]] = field(default_factory=dict)
     by_genre: dict[int, list[int]] = field(default_factory=dict)
     popular: list[int] = field(default_factory=list)
     #: Per track: the song's popularity as it counts in the rank, the decade of its original year.
     pop_score: list[float] = field(default_factory=list)
     decade: list[int] = field(default_factory=list)
-    #: Per mood: (track, weight) for every track that has it.
-    mood_pairs: dict[int, list[tuple[int, float]]] = field(default_factory=dict)
     #: Per song: its tracks.
     members: dict[int, list[int]] = field(default_factory=dict)
-    #: The strongest weight per track for a mood filter, kept per filter (the index never changes).
+    #: The strongest weight per track for a mood filter, kept for the last ``MOOD_CACHE`` filters (the index never
+    #: changes).
     mood_cache: dict[str, dict[int, float]] = field(default_factory=dict)
 
     @property
@@ -144,6 +152,8 @@ def prepare(catalog: dict[str, Any]) -> Index:
         ix.artist_tracks.append([])
         ix.artist_position[artist_id] = position
     album_moods: list[list[int]] = []
+    #: Weights alike are one dict: the tracks of an album without moods of their own all have the same.
+    alike: dict[tuple[int, int, tuple[int, ...]], dict[int, float]] = {}
     for position, (album_id, title, artist, year, cover, genres, styles, moods, added) in enumerate(catalog["albums"]):
         ix.album_ids.append(album_id)
         ix.album_title.append(title)
@@ -166,13 +176,17 @@ def prepare(catalog: dict[str, Any]) -> Index:
         artist = ix.album_artist[album] if album >= 0 else -1
         album_artist = ix.artist_name[artist] if artist >= 0 else ""
         shown = own or album_artist
-        weights: dict[int, float] = {}
-        for mood in ix.artist_moods[artist] if artist >= 0 else ():
-            weights[mood] = ARTIST_WEIGHT
-        for mood in album_moods[album] if album >= 0 else ():
-            weights[mood] = ALBUM_WEIGHT
-        for mood in moods:
-            weights[mood] = TRACK_WEIGHT
+        kind = (artist, album, tuple(moods))
+        weights = alike.get(kind)
+        if weights is None:
+            weights = {}
+            for mood in ix.artist_moods[artist] if artist >= 0 else ():
+                weights[mood] = ARTIST_WEIGHT
+            for mood in album_moods[album] if album >= 0 else ():
+                weights[mood] = ALBUM_WEIGHT
+            for mood in moods:
+                weights[mood] = TRACK_WEIGHT
+            alike[kind] = weights
         album_title = ix.album_title[album] if album >= 0 else ""
         ix.ids.append(track_id)
         ix.title.append(title)
@@ -199,8 +213,12 @@ def prepare(catalog: dict[str, Any]) -> Index:
         if artist >= 0:
             ix.artist_tracks[artist].append(position)
         for mood, weight in weights.items():
-            ix.by_mood.setdefault(mood, []).append(position)
-            ix.mood_pairs.setdefault(mood, []).append((position, weight))
+            places = ix.by_mood.get(mood)
+            if places is None:
+                places = ix.by_mood[mood] = array("I")
+                ix.by_mood_level[mood] = bytearray()
+            places.append(position)
+            ix.by_mood_level[mood].append(LEVELS.index(weight))
         ix.by_decade.setdefault(year // 10 * 10, []).append(position)
         ix.decade.append(year // 10 * 10)
         for genre in ix.album_genres[album] if album >= 0 else ():
@@ -273,17 +291,23 @@ def track_view(ix: Index, position: int) -> dict[str, Any]:
 
 
 def _mood_weights(ix: Index, mood: str, moods: set[int]) -> dict[int, float]:
-    """The strongest weight of a wanted mood per track that has one (kept: the same filter costs once)."""
-    found = ix.mood_cache.get(mood)
+    """The strongest weight of a wanted mood per track that has one (kept: the same filter costs once). Requests in
+    several threads may share an index: every step on the cache holds up if another one changed it meanwhile."""
+    found = ix.mood_cache.pop(mood, None)
     if found is None:
         found = {}
         for one in moods:
-            for position, weight in ix.mood_pairs.get(one, ()):
+            for position, level in zip(ix.by_mood.get(one, ()), ix.by_mood_level.get(one, b""), strict=True):
+                weight = LEVELS[level]
                 if weight > found.get(position, 0.0):
                     found[position] = weight
-        if len(ix.mood_cache) > 400:
-            ix.mood_cache.clear()
-        ix.mood_cache[mood] = found
+    # The last one used comes last; past ``MOOD_CACHE``, the one used longest ago goes.
+    ix.mood_cache[mood] = found
+    while len(ix.mood_cache) > MOOD_CACHE:
+        try:
+            del ix.mood_cache[next(iter(ix.mood_cache))]
+        except (KeyError, RuntimeError, StopIteration):
+            break
     return found
 
 
